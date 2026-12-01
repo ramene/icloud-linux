@@ -82,5 +82,30 @@ class HelperTests(unittest.TestCase):
         self.assertTrue(callable(spike.authorize))
 
 
+class LargeTreeTests(unittest.TestCase):
+    def test_human_bytes(self):
+        self.assertEqual(spike.human_bytes(0), "0 B")
+        self.assertEqual(spike.human_bytes(512), "512 B")
+        self.assertEqual(spike.human_bytes(1536), "1.5 KiB")
+        self.assertEqual(spike.human_bytes(5 * 1024**4), "5.0 TiB")  # the 5 TB account
+
+    def test_cache_eviction_under_limit_is_noop(self):
+        entries = [{"id": "a", "size": 10, "atime": 1}, {"id": "b", "size": 10, "atime": 2}]
+        self.assertEqual(spike.plan_cache_eviction(entries, 100), [])
+
+    def test_cache_eviction_evicts_lru_until_under_limit(self):
+        entries = [
+            {"id": "old", "size": 60, "atime": 1},
+            {"id": "mid", "size": 60, "atime": 2},
+            {"id": "new", "size": 60, "atime": 3},
+        ]  # total 180, limit 120 -> must drop 60+; LRU first
+        self.assertEqual(spike.plan_cache_eviction(entries, 120), ["old"])
+        # tighter ceiling drops the two oldest, in LRU order
+        self.assertEqual(spike.plan_cache_eviction(entries, 60), ["old", "mid"])
+
+    def test_cache_limit_default_is_50gib(self):
+        self.assertEqual(spike.CACHE_LIMIT_BYTES, 50 * 1024**3)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

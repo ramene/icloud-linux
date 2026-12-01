@@ -12,9 +12,21 @@ given via the env var GDRIVE_CLIENT_JSON. Importing this module performs NO netw
 auth — every Google import is inside a function. A token or secret is NEVER printed; only
 paths and file ids are.
 
-  GDRIVE_CLIENT_JSON    (required for the live run) path to the OAuth client JSON
-  GDRIVE_DOWNLOAD_NAME  (optional) name of the top-level file to download; else the first file
-  CLOUD_BRIDGE_CONFIG   (optional) config dir; default ~/.config/cloud-bridge
+  GDRIVE_CLIENT_JSON       (required for the live run) path to the OAuth client JSON
+  GDRIVE_DOWNLOAD_NAME     (optional) name of the top-level file to download; else the first file
+  CLOUD_BRIDGE_CONFIG      (optional) config dir; default ~/.config/cloud-bridge
+  CLOUD_BRIDGE_CACHE_LIMIT (optional) local cache ceiling in bytes; default 50 GiB
+
+Large tree (goal: the account holds up to 5 TB). The spike never walks the whole tree:
+  - Lazy listing: one folder's children are fetched on demand and paged (list_children, the
+    FUSE readdir unit) — never a recursive crawl of 5 TB.
+  - On-demand download: a file's bytes are fetched only when read (get_media / range reads in
+    a real FUSE layer), not prefetched.
+  - Bounded cache: a local cache dir with a byte ceiling (CLOUD_BRIDGE_CACHE_LIMIT); when it
+    would be exceeded, least-recently-used entries are evicted (plan_cache_eviction).
+A build NEVER runs directly against the live network mount (that is build-over-network, which
+the fleet build law forbids): the mount is the 5 TB surface; builds read through the bounded
+local cache, or copy the needed subtree to internal disk first. Flagged to LEAD.
 """
 import datetime
 import json
@@ -28,6 +40,8 @@ CONFIG_DIR = Path(os.environ.get("CLOUD_BRIDGE_CONFIG", "~/.config/cloud-bridge"
 TOKEN_PATH = CONFIG_DIR / "gdrive-token.json"
 START_TOKEN_PATH = CONFIG_DIR / "gdrive-changes.token"
 SPIKE_FOLDER = "cloud-bridge-spike"
+# Local read-through cache ceiling for the natural-drive mount (default 50 GiB).
+CACHE_LIMIT_BYTES = int(os.environ.get("CLOUD_BRIDGE_CACHE_LIMIT", str(50 * 1024**3)))
 
 
 # --------------------------------------------------------------------------------------
@@ -105,6 +119,33 @@ def extract_code(pasted: str) -> str:
     return s
 
 
+def human_bytes(n) -> str:
+    """1500000000 -> '1.4 GiB'. Used to report the 5 TB account in readable units."""
+    n = float(n)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB", "PiB"):
+        if abs(n) < 1024.0 or unit == "PiB":
+            return f"{int(n)} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024.0
+
+
+def plan_cache_eviction(entries, limit_bytes):
+    """Bounded-cache policy for the natural-drive mount (large-tree handling).
+
+    `entries`: [{'id', 'size', 'atime'}]. Return the ids to evict, least-recently-used
+    first, so the remaining total stays <= limit_bytes. Empty when already under the ceiling.
+    """
+    total = sum(int(e["size"]) for e in entries)
+    if total <= limit_bytes:
+        return []
+    evict = []
+    for e in sorted(entries, key=lambda x: x["atime"]):
+        if total <= limit_bytes:
+            break
+        evict.append(e["id"])
+        total -= int(e["size"])
+    return evict
+
+
 # --------------------------------------------------------------------------------------
 # Live flow — needs Google; only reached from main(). Imports are local so `import spike`
 # stays network-free and testable without the client JSON.
@@ -161,14 +202,44 @@ def service(creds):
     return build("drive", "v3", credentials=creds, cache_discovery=False)
 
 
-def list_top(svc, n: int = 100):
-    """My Drive top level = non-trashed children of 'root'."""
-    resp = svc.files().list(
-        q="'root' in parents and trashed=false",
-        pageSize=n,
-        fields="files(id,name,mimeType,size)",
+def about_storage(svc):
+    """Account storage quota + user — how the spike reports the ~5 TB size."""
+    return svc.about().get(
+        fields="storageQuota,user(emailAddress,displayName)"
     ).execute()
-    return resp.get("files", [])
+
+
+def list_children(svc, parent_id: str = "root", folders_only: bool = False, page_cap: int = None):
+    """Lazy, paged listing of ONE folder's children — the FUSE readdir unit.
+
+    For a 5 TB tree we never crawl recursively: each directory is listed on demand and paged
+    (nextPageToken). `page_cap` bounds the spike's own output; a real mount pages fully.
+    """
+    q = f"'{parent_id}' in parents and trashed=false"
+    if folders_only:
+        q += " and mimeType='application/vnd.google-apps.folder'"
+    out, token, pages = [], None, 0
+    while True:
+        resp = svc.files().list(
+            q=q, pageSize=1000, pageToken=token,
+            fields="nextPageToken,files(id,name,mimeType,size)",
+        ).execute()
+        out.extend(resp.get("files", []))
+        token = resp.get("nextPageToken")
+        pages += 1
+        if not token or (page_cap and pages >= page_cap):
+            break
+    return out
+
+
+def list_top(svc):
+    """My Drive top level = non-trashed children of 'root' (lazy, paged)."""
+    return list_children(svc, "root")
+
+
+def list_top_folders(svc):
+    """Top-level folders only — the natural-drive's first-level directories."""
+    return list_children(svc, "root", folders_only=True)
 
 
 def find_or_create_folder(svc, name: str) -> str:
@@ -222,6 +293,20 @@ def upload_spike(svc, folder_id: str):
 def main():
     creds = authorize()
     svc = service(creds)
+
+    # Goal: the account holds up to 5 TB. Report its size + top-level folders.
+    about = about_storage(svc)
+    q = about.get("storageQuota", {})
+    limit = q.get("limit")
+    print("\naccount storage:")
+    print(f"  used:  {human_bytes(q.get('usage', 0))} (in Drive: {human_bytes(q.get('usageInDrive', 0))})")
+    print(f"  limit: {human_bytes(limit) if limit else 'unlimited/pooled'}")
+    print(f"  local cache ceiling: {human_bytes(CACHE_LIMIT_BYTES)}")
+
+    folders = list_top_folders(svc)
+    print(f"\ntop-level folders ({len(folders)}):")
+    for d in folders:
+        print(f"  {d['name']}/  {d['id']}")
 
     files = list_top(svc)
     print(f"\nMy Drive top level ({len(files)} items):")
