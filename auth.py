@@ -155,8 +155,17 @@ def main():
     )
     os.makedirs(cookie_dir, exist_ok=True)
 
+    # LEAD 2026-11-30 (operator): the Apple ID and password may be typed at the prompt.
+    # The example placeholder counts as missing. Nothing typed here is written to disk.
+    typed_id = False
+    if not username or "example.com" in str(username):
+        username = input("Apple ID: ").strip()
+        typed_id = True
+    if typed_id or not password or str(password).startswith("your_"):
+        import getpass
+        password = getpass.getpass("Apple ID password (not shown, not stored): ")
     if not username or not password:
-        print("Missing username/password in config.", file=sys.stderr)
+        print("Missing username/password.", file=sys.stderr)
         sys.exit(1)
 
     print("Detecting Apple account partition...")

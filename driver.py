@@ -2195,8 +2195,12 @@ iCloud Linux: Mount iCloud Drive as a FUSE filesystem
     config = parse_config(args.config)
     username = config.get("username")
     password = config.get("password")
-    if not username or not password:
-        logger.error("Username or password not provided in config file")
+    # LEAD 2026-11-30 (operator, option 1): no password on disk. The saved session from
+    # ./icloudctl auth is used; a placeholder password counts as none.
+    if password and str(password).startswith("your_"):
+        password = None
+    if not username or "example.com" in str(username):
+        logger.error("Username (Apple ID) not provided in config file")
         sys.exit(1)
 
     cache_dir = os.path.expanduser(config.get("cache_dir", "~/.cache/icloud-linux"))

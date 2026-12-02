@@ -277,9 +277,25 @@ cmd_quickstart() {
   cmd_start
 }
 
+cmd_paths() {
+  # The config/session/cache paths this invocation resolves to, after any
+  # --config. Read-only; used by callers (and the s517 helper) to find a
+  # volume's own folder, and by the config-path tests.
+  echo "config_dir: $CONFIG_DIR"
+  echo "config_file: $CONFIG_FILE"
+  echo "env_file: $ENV_FILE"
+  echo "cache_dir: $CACHE_DIR"
+  echo "state_dir: $STATE_DIR"
+}
+
 usage() {
   cat <<EOF
-Usage: ./icloudctl <command> [args]
+Usage: ./icloudctl [--config <dir>] <command> [args]
+
+Global:
+  --config <dir>           Use <dir> as this run's config/session/cache root, so
+                           one account or one volume keeps its own folder (s517).
+                           Goes before the command and applies to every one.
 
 Commands:
   quickstart [mount_dir]   One-command guided setup
@@ -305,10 +321,29 @@ Commands:
   logs                     Tail service logs
   doctor                   Check local setup health
   uninstall [--purge]      Remove service (optionally remove local data)
+  paths                    Print the resolved config/session/cache paths
 EOF
 }
 
 main() {
+  # A global --config <dir> before the command makes <dir> this run's config,
+  # session and cache root (s517): one account or one volume keeps its own
+  # folder. It applies to every subcommand below.
+  while [[ "${1:-}" == "--config" || "${1:-}" == --config=* ]]; do
+    local dir
+    if [[ "$1" == --config=* ]]; then
+      dir="${1#--config=}"; shift
+    else
+      dir="${2:-}"; shift; shift || true
+    fi
+    [[ -n "$dir" ]] || { echo "--config needs a path"; exit 1; }
+    reject_control_chars "--config path" "$dir"
+    CONFIG_DIR="$dir"
+    CONFIG_FILE="$CONFIG_DIR/config.yaml"
+    ENV_FILE="$CONFIG_DIR/icloud.env"
+    CACHE_DIR="$CONFIG_DIR/cache"
+    STATE_DIR="$CONFIG_DIR/state"
+  done
   local cmd="${1:-}"
   shift || true
   case "$cmd" in
@@ -327,6 +362,7 @@ main() {
     logs) cmd_logs ;;
     doctor) cmd_doctor ;;
     uninstall) cmd_uninstall "$@" ;;
+    paths) cmd_paths ;;
     ""|-h|--help|help) usage ;;
     *) echo "Unknown command: $cmd"; usage; exit 1 ;;
   esac
